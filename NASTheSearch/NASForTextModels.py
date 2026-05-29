@@ -15,8 +15,28 @@ from rank_bm25 import BM25Okapi
 from sklearn.metrics.pairwise import cosine_similarity
 from sentence_transformers import SentenceTransformer
 import chromadb
+import pickle
+from pathlib import Path
 
+ACTIVATIONS = {
+    "relu": nn.ReLU,
+    "gelu": nn.GELU,
+    "tanh": nn.Tanh,
+    "sigmoid": nn.Sigmoid,
+    "leaky_relu": nn.LeakyReLU,
+    "elu": nn.ELU,
+}
 
+WEIGHT_INITS = [
+    "xavier_uniform",
+    "xavier_normal",
+    "kaiming_uniform",
+    "kaiming_normal",
+    "normal",
+]
+
+ARTIFACT_DIR = Path("./nas_artifacts")
+ARTIFACT_DIR.mkdir(exist_ok=True)
 # ============================================================
 # 1. Data loading: PDF, CSV, DOCX, TXT
 # ============================================================
@@ -591,48 +611,207 @@ def run_pipeline(data_folder="./example_docs"):
     documents = load_documents(data_folder)
 
     if not documents:
-        documents = [
-            {
-                "id": "demo.txt",
-                "source": "generated",
-                "text": """
-                Photosynthesis lets plants convert sunlight, water and carbon dioxide into glucose and oxygen.
-                Neural networks are models with layers of connected units that learn from data.
-                Gravity is a force that attracts masses toward each other.
-                """
-            }
-        ]
+        def run_pipeline(data_folder="./example_docs"):
+            documents = load_documents(data_folder)
 
-    asag_data = example_asag_dataset()
+            if not documents:
+                documents = [
+                    {
+                        "id": "demo.txt",
+                        "source": "generated",
+                        "text": """
+                        Photosynthesis lets plants convert sunlight, water and carbon dioxide into glucose and oxygen.
+                        Neural networks are models with layers of connected units that learn from data.
+                        Gravity is a force that attracts masses toward each other.
+                        """
+                    }
+                ]
 
-    print("Step 1: base model and tokenizer search with genetic learning")
-    elites = genetic_search(documents, asag_data)
+            asag_data = example_asag_dataset()
 
-    best_seed, seed_score = elites[0]
+            print("Step 1: genetic NAS")
+            elites = genetic_search(documents, asag_data)
 
-    print("\nStep 2: reinforcement refinement")
-    best_rl, best_score = rl_refine(
-        documents,
-        asag_data,
-        seed_score=seed_score,
+            best_seed, seed_score = elites[0]
+
+            print("\nStep 2: reinforcement NAS refinement")
+            best_rl, best_score = rl_refine(
+                documents,
+                asag_data,
+                seed_score=seed_score,
+            )
+
+            final_cfg = best_rl or best_seed
+            final_score = best_score if best_rl else seed_score
+
+            print("\nStep 3: final vocab generation")
+            texts = [d["text"] for d in documents]
+
+            vocab = generate_vocab(
+                texts,
+                vocab_size=final_cfg.tokenizer.vocab_size,
+                min_freq=final_cfg.tokenizer.min_freq,
+            )
+
+            print("\nStep 4: save vocab, model, config, and NAS training suggestion")
+            artifact_paths = save_postprocess_artifacts(
+                final_cfg=final_cfg,
+                vocab=vocab,
+                score=final_score,
+            )
+
+            print("\nFinal NAS configuration:")
+            print(json.dumps(asdict(final_cfg), indent=2))
+
+            print("\nArtifact paths:")
+            print(json.dumps(artifact_paths, indent=2))
+
+            return final_cfg, artifact_paths
+
+class NASResultModel(nn.Module):
+    """
+    Small trainable head representing the final searched configuration.
+    Used to persist activation, dropout, hidden size, and weight initialization.
+    """
+    def __init__(self, config: NASConfig, input_dim=384):
+        super().__init__()
+
+        act = ACTIVATIONS[config.activation]()
+
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, config.hidden_size),
+            act,
+            nn.Dropout(config.dropout),
+            nn.Linear(config.hidden_size, 1),
+            nn.Sigmoid()
+        )
+
+        self.apply_weight_init(config.weight_init)
+
+    def apply_weight_init(self, init_name):
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                if init_name == "xavier_uniform":
+                    nn.init.xavier_uniform_(module.weight)
+                elif init_name == "xavier_normal":
+                    nn.init.xavier_normal_(module.weight)
+                elif init_name == "kaiming_uniform":
+                    nn.init.kaiming_uniform_(module.weight)
+                elif init_name == "kaiming_normal":
+                    nn.init.kaiming_normal_(module.weight)
+                elif init_name == "normal":
+                    nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(self, x):
+        return self.net(x)
+
+def save_postprocess_artifacts(final_cfg, vocab, score):
+    ARTIFACT_DIR.mkdir(exist_ok=True)
+
+    vocab_path = ARTIFACT_DIR / "vocab.json"
+    config_path = ARTIFACT_DIR / "final_nas_config.json"
+    model_path = ARTIFACT_DIR / "result_model.pt"
+    report_path = ARTIFACT_DIR / "training_suggestion.json"
+
+    with open(vocab_path, "w", encoding="utf-8") as f:
+        json.dump(vocab, f, indent=2, ensure_ascii=False)
+
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(asdict(final_cfg), f, indent=2, ensure_ascii=False)
+
+    result_model = NASResultModel(final_cfg)
+    torch.save(
+        {
+            "model_state_dict": result_model.state_dict(),
+            "nas_config": asdict(final_cfg),
+            "score": score,
+        },
+        model_path,
     )
 
-    final_cfg = best_rl or best_seed
+    suggestion = make_training_suggestion(final_cfg, score)
 
-    print("\nFinal NAS configuration:")
-    print(json.dumps(asdict(final_cfg), indent=2))
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(suggestion, f, indent=2, ensure_ascii=False)
 
-    texts = [d["text"] for d in documents]
-    vocab = generate_vocab(
-        texts,
-        final_cfg.tokenizer.vocab_size,
-        final_cfg.tokenizer.min_freq,
-    )
-    save_vocab(vocab, "vocab.json")
+    print("\nSaved post-process artifacts:")
+    print(vocab_path)
+    print(config_path)
+    print(model_path)
+    print(report_path)
 
-    print("\nSaved vocab.json")
-    return final_cfg
+    return {
+        "vocab": str(vocab_path),
+        "config": str(config_path),
+        "model": str(model_path),
+        "training_suggestion": str(report_path),
+    }
 
+def make_training_suggestion(cfg: NASConfig, score: float):
+    model = cfg.base_model
 
+    if "MiniLM" in model:
+        batch_size = 32
+        epochs = 3
+        warmup_ratio = 0.1
+    elif "mpnet" in model:
+        batch_size = 16
+        epochs = 4
+        warmup_ratio = 0.08
+    else:
+        batch_size = 24
+        epochs = 3
+        warmup_ratio = 0.1
+
+    if score < 0.75:
+        epochs += 2
+        hard_negative_mining = True
+    else:
+        hard_negative_mining = False
+
+    return {
+        "selected_base_model": cfg.base_model,
+        "recommended_training_task": "hybrid retrieval + ASAG scoring",
+        "training_strategy": {
+            "phase_1": "fine-tune sentence-transformer with question/context positive pairs",
+            "phase_2": "train ASAG scorer with reference answer, student answer, and retrieved context",
+            "phase_3": "evaluate hybrid BERT + BM25 retrieval using Recall@K and MRR",
+            "phase_4": "evaluate ASAG using MAE, Pearson, Spearman, and Jaccard agreement",
+        },
+        "hyperparameters": {
+            "learning_rate": cfg.learning_rate,
+            "batch_size": batch_size,
+            "epochs": epochs,
+            "dropout": cfg.dropout,
+            "hidden_size": cfg.hidden_size,
+            "activation": cfg.activation,
+            "weight_init": cfg.weight_init,
+            "warmup_ratio": warmup_ratio,
+            "max_length": cfg.tokenizer.max_length,
+            "chunk_size": cfg.tokenizer.chunk_size,
+            "chunk_overlap": cfg.tokenizer.chunk_overlap,
+        },
+        "tokenizer_recommendation": {
+            "lowercase": cfg.tokenizer.lowercase,
+            "remove_punctuation": cfg.tokenizer.remove_punctuation,
+            "vocab_size": cfg.tokenizer.vocab_size,
+            "min_freq": cfg.tokenizer.min_freq,
+        },
+        "data_recommendation": {
+            "retrieval_pairs": "question -> best document chunks",
+            "asag_rows": "question, reference_answer, student_answer, human_score",
+            "negative_examples": "irrelevant chunks and weak answers",
+            "hard_negative_mining": hard_negative_mining,
+        },
+        "estimated_quality": score,
+    }
 if __name__ == "__main__":
     run_pipeline("./example_docs")
+
+## nas_artifacts/vocab.json
+## nas_artifacts/final_nas_config.json
+## nas_artifacts/result_model.pt
+## nas_artifacts/training_suggestion.json
